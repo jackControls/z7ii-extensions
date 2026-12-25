@@ -1,0 +1,165 @@
+name: Mac release
+run-name: "${{ inputs.publish && 'Sign and publish' || 'Rehearse' }} · ${{ inputs.source }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Published upstream tag (vX.Y.Z), or a full fork commit SHA for rehearsal only
+        type: string
+        required: true
+      publish:
+        description: Request approval to sign, notarize and publish on jackControls/z7ii-extensions
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-release-${{ inputs.source }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.repository == 'jackControls/z7ii-extensions' && github.ref == 'refs/heads/main' && github.actor == 'jackControls'
+    runs-on: ubuntu-24.04
+    outputs:
+      repo: ${{ steps.resolve.outputs.repo }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Pin a published release or a rehearsal commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ inputs.source }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            repo=JKWTCN/z7ii-extensions
+            tag="$SOURCE"
+            gh api "repos/$repo/releases/tags/$tag" |
+              jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease == false'
+            sha=$(gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha)
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            if ! gh api "repos/$repo/contents/tools/desktop/Cargo.toml?ref=$sha" --silent; then
+              echo "::error::Cannot find the shared desktop app at $tag. Choose a release that includes PR #35."
+              exit 1
+            fi
+          elif [[ "$PUBLISH" == false && "$SOURCE" =~ ^[0-9a-f]{40}$ ]]; then
+            repo=$GITHUB_REPOSITORY
+            sha=$SOURCE
+            tag=''
+          else
+            echo '::error::Publishing requires a stable upstream release tag. A full commit SHA is only valid for rehearsal.'
+            exit 1
+          fi
+          printf 'repo=%s\nsha=%s\ntag=%s\n' "$repo" "$sha" "$tag" >> "$GITHUB_OUTPUT"
+          echo "Source commit [$sha](https://github.com/$repo/commit/$sha)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ needs.source.outputs.repo }}
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Build and test without Apple credentials
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          TAG: ${{ needs.source.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ -z "$TAG" || "$(cat releases/latest/VERSION)" == "$TAG" ]]
+          rustup default stable
+          tools/macos/build.sh
+          cargo test --release --locked --manifest-path tools/desktop/Cargo.toml --target-dir artifacts/desktop-build/rust
+          python -B tools/desktop/test.py
+          shasum -a 256 "artifacts/macos/Z7II Tools.app/Contents/MacOS/Z7IITools" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: app-${{ matrix.arch }}
+          path: artifacts/macos/Z7II Tools.app/
+          if-no-files-found: error
+          retention-days: 2
+
+  package:
+    needs: [source, build]
+    name: "${{ inputs.publish && 'Sign' || 'Verify' }} · ${{ needs.source.outputs.sha }}"
+    if: "!inputs.publish || (needs.source.outputs.tag != '' && needs.source.outputs.repo == 'JKWTCN/z7ii-extensions')"
+    environment: ${{ inputs.publish && 'mac-signing' || 'mac-rehearsal' }}
+    runs-on: macos-15
+    timeout-minutes: 50
+    steps:
+      # Only the fork's pinned packaging script runs here. Never run the built apps.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/mac-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: app-*
+          path: incoming
+      - name: Check both bundles and rehearse ZIP extraction
+        env:
+          TAG: ${{ needs.source.outputs.tag }}
+        run: bash .github/mac-release/package.sh check
+      - name: Sign with Developer ID, notarize, staple and verify
+        if: inputs.publish
+        env:
+          TAG: ${{ needs.source.outputs.tag }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: bash .github/mac-release/package.sh sign
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.publish && 'notarized-mac' || 'rehearsal-only' }}
+          path: ${{ inputs.publish && 'signed' || 'rehearsal' }}/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: inputs.publish && needs.source.outputs.tag != ''
+    needs: [source, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: notarized-mac
+          path: dist
+      - name: Publish the verified ZIPs on the fork
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.source.outputs.tag }}
+          SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/JKWTCN/z7ii-extensions/commits/refs/tags/$TAG" --jq .sha)" == "$SHA" ]]
+          sha256sum -c SHA256SUMS
+          gh release create "macos-$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+            --title "Z7II Tools for macOS $TAG" \
+            --notes "Developer ID signed and notarized builds of [JKWTCN/z7ii-extensions $TAG](https://github.com/JKWTCN/z7ii-extensions/commit/$SHA). Choose arm64 for Apple Silicon or x64 for Intel." \
+            "Z7II-Tools-$TAG-macos-arm64.zip" "Z7II-Tools-$TAG-macos-x64.zip" SHA256SUMS
