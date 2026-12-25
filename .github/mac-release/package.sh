@@ -3,13 +3,17 @@
 set -euo pipefail
 umask 077
 
+# A failed standalone [[ ... ]] can continue under macOS Bash 3.2 with set -e.
+fail() {
+  echo "::error::$1" >&2
+  exit 1
+}
+
 check_bundle() {
-  local app=$1 arch=$2 plist="$1/Contents/Info.plist" bin="$1/Contents/MacOS/Z7IITools"
+  local app=$1 arch=$2 plist="$1/Contents/Info.plist" bin="$1/Contents/MacOS/Z7IITools" special
   # The shared desktop bundle contains one program and no links, helpers or plug-ins.
-  if [[ -n "$(find "$app" ! -type f ! -type d -print -quit)" ]]; then
-    echo "Unexpected link or special file in $arch app" >&2
-    return 1
-  fi
+  special=$(find "$app" ! -type f ! -type d -print -quit)
+  [[ -z "$special" ]] || fail "Unexpected link or special file in $arch app"
   (cd "$app" && find . -type f -print | LC_ALL=C sort) | diff -u - <(cat <<'FILES'
 ./Contents/Info.plist
 ./Contents/MacOS/Z7IITools
@@ -20,10 +24,10 @@ check_bundle() {
 ./Contents/_CodeSignature/CodeResources
 FILES
   )
-  [[ "$(plutil -extract CFBundleExecutable raw "$plist")" == Z7IITools ]]
-  [[ "$(plutil -extract CFBundleIdentifier raw "$plist")" == local.z7ii.extensions.tools ]]
-  [[ -z "$TAG" || "$(plutil -extract Z7IIModuleVersion raw "$plist")" == "$TAG" ]]
-  [[ "$(lipo -archs "$bin")" == "$arch" ]]
+  [[ "$(plutil -extract CFBundleExecutable raw "$plist")" == Z7IITools ]] || fail "Wrong $arch executable"
+  [[ "$(plutil -extract CFBundleIdentifier raw "$plist")" == local.z7ii.extensions.tools ]] || fail "Wrong $arch bundle ID"
+  [[ -z "$TAG" || "$(plutil -extract Z7IIModuleVersion raw "$plist")" == "$TAG" ]] || fail "Wrong $arch version for $TAG"
+  [[ "$(lipo -archs "$bin")" == "$arch" ]] || fail "Expected $arch architecture"
   # The Actions artifact transfer retains file contents but drops the execute bit.
   chmod 755 "$bin"
   codesign --verify --strict --deep "$app"
@@ -48,7 +52,7 @@ prepare_identity() {
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
   security list-keychains -d user -s "$keychain"
   identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application:/ {print $2}')
-  [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo 'Expected exactly one Developer ID Application identity' >&2; exit 1; }
+  [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]] || fail 'Expected exactly one Developer ID Application identity'
 }
 
 notarize() {
@@ -67,20 +71,29 @@ mode=${1:?Expected check or sign}
 case "$mode" in
   check) output=rehearsal ;;
   sign)
-    [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Signing requires a stable release tag'
     output=signed
-    prepare_identity
     ;;
   *) exit 2 ;;
 esac
+# Validate both architectures before creating a keychain or signing either app.
+for arch in arm64 x86_64; do
+  app="stage/$arch/Z7II Tools.app"
+  if [[ "$mode" == check ]]; then
+    mkdir -p "stage/$arch"
+    mv "incoming/app-$arch" "$app"
+  fi
+  check_bundle "$app" "$arch"
+done
+if [[ "$mode" == sign ]]; then
+  prepare_identity
+fi
+
 mkdir "$output"
 for arch in arm64 x86_64; do
   label=${arch/x86_64/x64}
   app="stage/$arch/Z7II Tools.app"
   if [[ "$mode" == check ]]; then
-    mkdir -p "stage/$arch"
-    mv "incoming/app-$arch" "$app"
-    check_bundle "$app" "$arch"
     zip="$output/REHEARSAL-macos-$label.zip"
   else
     notarize "$app" "$arch"

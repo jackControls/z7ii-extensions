@@ -43,7 +43,7 @@ jobs:
             gh api "repos/$repo/releases/tags/$tag" |
               jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease == false'
             sha=$(gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha)
-            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Invalid release commit'; exit 1; }
             if ! gh api "repos/$repo/contents/tools/desktop/Cargo.toml?ref=$sha" --silent; then
               echo "::error::Cannot find the shared desktop app at $tag. Choose a release that includes PR #35."
               exit 1
@@ -86,7 +86,10 @@ jobs:
           TAG: ${{ needs.source.outputs.tag }}
         run: |
           set -euo pipefail
-          [[ -z "$TAG" || "$(cat releases/latest/VERSION)" == "$TAG" ]]
+          if [[ -n "$TAG" && "$(cat releases/latest/VERSION)" != "$TAG" ]]; then
+            echo '::error::Bundled module version differs from the release tag'
+            exit 1
+          fi
           rustup default stable
           tools/macos/build.sh
           cargo test --release --locked --manifest-path tools/desktop/Cargo.toml --target-dir artifacts/desktop-build/rust
@@ -157,7 +160,8 @@ jobs:
           SHA: ${{ needs.source.outputs.sha }}
         run: |
           set -euo pipefail
-          [[ "$(gh api "repos/JKWTCN/z7ii-extensions/commits/refs/tags/$TAG" --jq .sha)" == "$SHA" ]]
+          current=$(gh api "repos/JKWTCN/z7ii-extensions/commits/refs/tags/$TAG" --jq .sha)
+          [[ "$current" == "$SHA" ]] || { echo '::error::Upstream tag moved before publishing'; exit 1; }
           sha256sum -c SHA256SUMS
           gh release create "macos-$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
             --title "Z7II Tools for macOS $TAG" \
