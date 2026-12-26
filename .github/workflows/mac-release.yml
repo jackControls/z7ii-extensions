@@ -61,15 +61,7 @@ jobs:
 
   build:
     needs: source
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-26
-            arch: arm64
-          - os: macos-26-intel
-            arch: x86_64
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-26
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -97,7 +89,7 @@ jobs:
           shasum -a 256 "artifacts/macos/Z7II Tools.app/Contents/MacOS/Z7IITools" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: app-${{ matrix.arch }}
+          name: app-arm64
           path: artifacts/macos/Z7II Tools.app/
           if-no-files-found: error
           retention-days: 2
@@ -118,9 +110,9 @@ jobs:
           sparse-checkout: .github/mac-release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: app-*
-          path: incoming
-      - name: Check both bundles and rehearse ZIP extraction
+          name: app-arm64
+          path: incoming/Z7II Tools.app
+      - name: Check the arm64 bundle and rehearse ZIP extraction
         env:
           TAG: ${{ needs.source.outputs.tag }}
         run: bash .github/mac-release/package.sh check
@@ -152,7 +144,7 @@ jobs:
         with:
           name: notarized-mac
           path: dist
-      - name: Publish the verified ZIPs on the fork
+      - name: Publish the verified Apple silicon ZIP on the fork
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
@@ -165,5 +157,5 @@ jobs:
           sha256sum -c SHA256SUMS
           gh release create "macos-$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
             --title "Z7II Tools for macOS $TAG" \
-            --notes "Developer ID signed and notarized builds of [JKWTCN/z7ii-extensions $TAG](https://github.com/JKWTCN/z7ii-extensions/commit/$SHA). Choose arm64 for Apple Silicon or x64 for Intel." \
-            "Z7II-Tools-$TAG-macos-arm64.zip" "Z7II-Tools-$TAG-macos-x64.zip" SHA256SUMS
+            --notes "Developer ID signed and notarized Apple silicon build of [JKWTCN/z7ii-extensions $TAG](https://github.com/JKWTCN/z7ii-extensions/commit/$SHA)." \
+            "Z7II-Tools-$TAG-macos-arm64.zip" SHA256SUMS
